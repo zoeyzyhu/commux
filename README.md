@@ -144,21 +144,24 @@ the same flags, for pointing `UCX_ROOT` at.
 
 ## Runtime tuning (environment variables)
 
-Read once at process start; opt-in and **off by default**, so default behavior is
-unchanged.
+Set these variables before launching the ranks.
 
 | variable | default | meaning |
 |----------|---------|---------|
 | `COMMUX_COALESCE` | off | Merge a multi-tensor `send()`/`recv()` vector (`tensors.size() > 1`, all on one memory type) into **one** UCX message via the IOV datatype — one rendezvous / tag-match / stream-sync instead of `V`. **Changes the wire format**, so every rank must set it the same way. `1`/`on` to enable. |
 | `COMMUX_GROUP` | off | Enable the coalescing window — the c10d `startCoalescing`/`endCoalescing` hooks, i.e. the analog of `ncclGroupStart`/`ncclGroupEnd`. Between the markers, `send`/`recv` defer their posts and are flushed together with a single stream-sync at `endCoalescing`. Wire-compatible with a non-grouping peer. `1`/`on` to enable. |
+| `COMMUX_ACTIVE_PROGRESS` | application default | Force busy polling with `1` or timed waiting with `0`. With the variable unset, a C++ caller can select a default per worker using `set_active_progress_default()`. Standalone groups use the timed wait. |
 
-**Always on (no flag):** wait paths are **event-driven** — a `Work::wait()`
-sleeps on the worker's wakeup fd (`UCP_FEATURE_WAKEUP` + `ucp_worker_wait`)
-instead of busy-spinning `ucp_worker_progress`, so a rank blocked on a transfer
-no longer pins a CPU core. Falls back to a yielding poll if the active transports
-expose no wakeup fd.
+In timed mode, a waiting thread progresses ready work, then sleeps on the UCX
+worker's wakeup file descriptor for up to 1 ms by default. If the transport
+provides no wakeup descriptor, the thread yields and tries again.
 
 ### When do these help?
+
+- **`COMMUX_ACTIVE_PROGRESS`** improved a two-GPU TE-2 forecast with one block
+  per rank. In a six-panel cubed-sphere diffusion run with three block threads
+  sharing each rank's worker, timed waits were faster with both one and four
+  physical CPU cores available per rank. Benchmark the intended block layout.
 
 - **`COMMUX_COALESCE` (IOV packing)** cuts per-message overhead, so it helps most
   when one `send`/`recv` carries **many** buffers over a **latency-bound /
@@ -180,8 +183,8 @@ expose no wakeup fd.
 | [31:0] userTag`, so receivers match exactly on `(sender, tag)`; `recvAnysource`
 wildcards the rank field. Endpoints bootstrap by exchanging worker addresses
 through the `c10d::Store`. `send`/`recv` are non-blocking and return a `Work`
-whose `wait()` is event-driven — it sleeps on the worker's wakeup fd rather than
-busy-spinning `ucp_worker_progress`; collectives run over tagged p2p with
+whose `wait()` drives UCX progress according to the selected wait mode.
+Collectives run over tagged p2p with
 `at::add/minimum/maximum` so the same code reduces CPU and CUDA tensors. CUDA
 buffers are stream-synchronized before UCX touches them. Optional
 message/operation coalescing is available at runtime — see **Runtime tuning**.

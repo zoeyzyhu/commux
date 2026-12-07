@@ -254,12 +254,12 @@ void check_reduce_op(c10d::ReduceOp op, const char* what) {
 // held to keep the underlying buffers alive until the transfer finishes.
 class UCXWork : public c10d::Work {
  public:
-  UCXWork(ucp_worker_h worker, std::mutex* mu, c10d::OpType opType,
+  UCXWork(ucp_worker_h worker, bool active_progress, c10d::OpType opType,
           std::vector<void*> reqs, std::vector<at::Tensor> tensors,
           int source_rank = -1, std::vector<ucp_dt_iov_t> iov = {})
       : c10d::Work(-1, opType),
         worker_(worker),
-        mu_(mu),
+        active_progress_(active_progress),
         reqs_(std::move(reqs)),
         tensors_(std::move(tensors)),
         source_rank_(source_rank),
@@ -281,21 +281,15 @@ class UCXWork : public c10d::Work {
   std::vector<at::Tensor> result() override { return tensors_; }
 
   bool wait(std::chrono::milliseconds /*timeout*/ = kNoTimeout) override {
-    // Event-driven wait: reap finished requests, drain ready completions, then
-    // block on the worker's wakeup fd until the next event instead of busy-
-    // spinning ucp_worker_progress() and burning a CPU core. The worker is
-    // UCS_THREAD_MODE_MULTI (internally thread-safe), so this path
-    // intentionally does NOT hold ProcessGroupUCX::worker_mu_: a thread parked
+    // Reap completions and drive progress. The worker is UCS_THREAD_MODE_MULTI,
+    // so this path intentionally does NOT hold worker_mu_: a thread parked
     // here must not block other threads from posting and progressing the shared
     // worker -- their progress is precisely what completes this Work. (Holding
     // the mutex across a blocking ucp_worker_wait() would serialize, and can
     // deadlock, multi-threaded consumers such as snapy.)
     while (!reap()) {
       if (ucp_worker_progress(worker_)) continue;  // advanced; re-check
-      // Idle: sleep on the worker's wakeup fd, but only until the next event or
-      // a short timeout -- a bounded sleep so concurrently parked threads can't
-      // miss a lost wakeup on the shared worker (see worker_wait_timed).
-      worker_wait_timed(worker_);
+      if (!active_progress_) worker_wait_timed(worker_);
     }
     if (err_) {
       std::rethrow_exception(err_);
@@ -308,7 +302,7 @@ class UCXWork : public c10d::Work {
   void synchronize() override {}
 
   // Fill a pending (empty) Work created at startCoalescing() with the requests
-  // and buffers produced by the endCoalescing() flush. Caller holds *mu_.
+  // and buffers produced by the endCoalescing() flush under the posting lock.
   void adopt(std::vector<void*> reqs, std::vector<at::Tensor> tensors) {
     reqs_ = std::move(reqs);
     tensors_ = std::move(tensors);
@@ -339,7 +333,7 @@ class UCXWork : public c10d::Work {
   }
 
   ucp_worker_h worker_;
-  std::mutex* mu_;
+  const bool active_progress_;
   std::vector<void*> reqs_;
   std::vector<at::Tensor> tensors_;
   int source_rank_;
@@ -352,10 +346,9 @@ class UCXWork : public c10d::Work {
 
 c10::intrusive_ptr<c10d::Work> completed_work(c10d::OpType opType,
                                               std::vector<at::Tensor> tensors,
-                                              ucp_worker_h worker,
-                                              std::mutex* mu) {
-  return c10::make_intrusive<UCXWork>(worker, mu, opType, std::vector<void*>{},
-                                      std::move(tensors));
+                                              ucp_worker_h worker) {
+  return c10::make_intrusive<UCXWork>(worker, false, opType,
+                                      std::vector<void*>{}, std::move(tensors));
 }
 
 }  // namespace
@@ -366,8 +359,16 @@ ProcessGroupUCX::ProcessGroupUCX(c10::intrusive_ptr<c10d::Store> store,
       store_(std::move(store)),
       rank_(rank),
       size_(size) {
+  set_active_progress_default(false);
   init_ucx();
   bootstrap_endpoints();
+}
+
+void ProcessGroupUCX::set_active_progress_default(bool active) {
+  const char* override_value = std::getenv("COMMUX_ACTIVE_PROGRESS");
+  active_progress_.store(
+      override_value ? std::strcmp(override_value, "1") == 0 : active,
+      std::memory_order_relaxed);
 }
 
 ProcessGroupUCX::~ProcessGroupUCX() {
@@ -513,13 +514,11 @@ void* ProcessGroupUCX::post_recv(at::Tensor& t, int src, uint32_t user_tag,
 
 void ProcessGroupUCX::wait_request(void* req) {
   if (req == nullptr) return;
-  // Drive progress while events are ready; otherwise sleep on the worker's
-  // wakeup fd (bounded, to avoid the lost-wakeup deadlock -- see
-  // worker_wait_timed) instead of busy-spinning. Caller holds worker_mu_.
+  // Caller holds the posting lock throughout this collective operation.
   ucs_status_t st;
   while ((st = ucp_request_check_status(req)) == UCS_INPROGRESS) {
     if (ucp_worker_progress(worker_)) continue;
-    worker_wait_timed(worker_);
+    if (!active_progress()) worker_wait_timed(worker_);
   }
   ucp_request_free(req);
   TORCH_CHECK(st == UCS_OK, "commux request failed: ", ucs_status_string(st));
@@ -615,7 +614,7 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupUCX::send(
     void* req =
         ucp_tag_send_nbx(eps_[dstRank], iov.data(), iov.size(), tagv, &p);
     reqs.push_back(normalize_request(req, "tag_send(iov)"));
-    return c10::make_intrusive<UCXWork>(worker_, &worker_mu_,
+    return c10::make_intrusive<UCXWork>(worker_, active_progress(),
                                         c10d::OpType::SEND, std::move(reqs),
                                         std::move(keep),
                                         /*source_rank=*/-1, std::move(iov));
@@ -628,8 +627,9 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupUCX::send(
   for (size_t i = 0; i < keep.size(); ++i)
     reqs.push_back(post_send(keep[i], dstRank, static_cast<uint32_t>(tag),
                              static_cast<uint32_t>(i), /*collective=*/false));
-  return c10::make_intrusive<UCXWork>(worker_, &worker_mu_, c10d::OpType::SEND,
-                                      std::move(reqs), std::move(keep));
+  return c10::make_intrusive<UCXWork>(worker_, active_progress(),
+                                      c10d::OpType::SEND, std::move(reqs),
+                                      std::move(keep));
 }
 
 c10::intrusive_ptr<c10d::Work> ProcessGroupUCX::recv(
@@ -680,17 +680,18 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupUCX::recv(
     void* req =
         ucp_tag_recv_nbx(worker_, iov.data(), iov.size(), tagv, mask, &p);
     reqs.push_back(normalize_request(req, "tag_recv(iov)"));
-    return c10::make_intrusive<UCXWork>(
-        worker_, &worker_mu_, c10d::OpType::RECV, std::move(reqs), tensors,
-        /*source_rank=*/-1, std::move(iov));
+    return c10::make_intrusive<UCXWork>(worker_, active_progress(),
+                                        c10d::OpType::RECV, std::move(reqs),
+                                        tensors,
+                                        /*source_rank=*/-1, std::move(iov));
   }
 
   reqs.reserve(tensors.size());
   for (size_t i = 0; i < tensors.size(); ++i)
     reqs.push_back(post_recv(tensors[i], srcRank, static_cast<uint32_t>(tag),
                              static_cast<uint32_t>(i), /*collective=*/false));
-  return c10::make_intrusive<UCXWork>(worker_, &worker_mu_, c10d::OpType::RECV,
-                                      std::move(reqs), tensors);
+  return c10::make_intrusive<UCXWork>(
+      worker_, active_progress(), c10d::OpType::RECV, std::move(reqs), tensors);
 }
 
 c10::intrusive_ptr<c10d::Work> ProcessGroupUCX::recvAnysource(
@@ -713,7 +714,7 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupUCX::recvAnysource(
     while ((msg = ucp_tag_probe_nb(worker_, want, kTagMaskAnySource,
                                    /*remove=*/1, &info)) == nullptr) {
       if (ucp_worker_progress(worker_)) continue;
-      if (ucp_worker_wait(worker_) != UCS_OK) std::this_thread::yield();
+      if (!active_progress()) worker_wait_timed(worker_);
     }
     source_rank = static_cast<int>(info.sender_tag >> 48);
 
@@ -727,8 +728,8 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupUCX::recvAnysource(
     wait_request(normalize_request(req, "tag_msg_recv"));
   }
   return c10::make_intrusive<UCXWork>(
-      worker_, &worker_mu_, c10d::OpType::RECVANYSOURCE, std::vector<void*>{},
-      tensors, source_rank);
+      worker_, active_progress(), c10d::OpType::RECVANYSOURCE,
+      std::vector<void*>{}, tensors, source_rank);
 }
 
 // Collectives: binomial tree over tagged p2p; 2*ceil(log2(P)) messages/rank.
@@ -788,7 +789,7 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupUCX::allreduce(
     reduce_locked(tensors, opts.reduceOp, /*root=*/0);
     broadcast_locked(tensors, /*root=*/0);
   }
-  return completed_work(c10d::OpType::ALLREDUCE, tensors, worker_, &worker_mu_);
+  return completed_work(c10d::OpType::ALLREDUCE, tensors, worker_);
 }
 
 c10::intrusive_ptr<c10d::Work> ProcessGroupUCX::reduce(
@@ -798,7 +799,7 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupUCX::reduce(
   if (size_ > 1) {
     reduce_locked(tensors, opts.reduceOp, static_cast<int>(opts.rootRank));
   }
-  return completed_work(c10d::OpType::REDUCE, tensors, worker_, &worker_mu_);
+  return completed_work(c10d::OpType::REDUCE, tensors, worker_);
 }
 
 c10::intrusive_ptr<c10d::Work> ProcessGroupUCX::broadcast(
@@ -807,7 +808,7 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupUCX::broadcast(
   if (size_ > 1) {
     broadcast_locked(tensors, static_cast<int>(opts.rootRank));
   }
-  return completed_work(c10d::OpType::BROADCAST, tensors, worker_, &worker_mu_);
+  return completed_work(c10d::OpType::BROADCAST, tensors, worker_);
 }
 
 c10::intrusive_ptr<c10d::Work> ProcessGroupUCX::barrier(
@@ -819,7 +820,7 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupUCX::barrier(
     reduce_locked(token, c10d::ReduceOp(c10d::ReduceOp::SUM), /*root=*/0);
     broadcast_locked(token, /*root=*/0);
   }
-  return completed_work(c10d::OpType::BARRIER, {}, worker_, &worker_mu_);
+  return completed_work(c10d::OpType::BARRIER, {}, worker_);
 }
 
 // ---------------------------------------------------------------------------
@@ -841,7 +842,7 @@ void ProcessGroupUCX::startCoalescing() {
   coalescing_ = true;
   deferred_.clear();
   pending_ = c10::make_intrusive<UCXWork>(
-      worker_, &worker_mu_, c10d::OpType::COALESCED, std::vector<void*>{},
+      worker_, active_progress(), c10d::OpType::COALESCED, std::vector<void*>{},
       std::vector<at::Tensor>{});
 }
 
@@ -850,7 +851,7 @@ c10::intrusive_ptr<c10d::Work> ProcessGroupUCX::endCoalescing() {
   if (!coalescing_) {
     // No open window (grouping disabled): the real per-op Works were already
     // returned by send()/recv(); hand back a completed no-op aggregate.
-    return completed_work(c10d::OpType::COALESCED, {}, worker_, &worker_mu_);
+    return completed_work(c10d::OpType::COALESCED, {}, worker_);
   }
   // Close the window and take ownership of its state up front, so that even if
   // a post below throws, the backend is left clean for the next exchange. (The

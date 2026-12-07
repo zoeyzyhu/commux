@@ -16,6 +16,7 @@
 #include <c10/util/intrusive_ptr.h>
 #include <ucp/api/ucp.h>
 
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -24,6 +25,8 @@
 #include <torch/csrc/distributed/c10d/Types.hpp>
 #include <torch/csrc/distributed/c10d/Work.hpp>
 #include <vector>
+
+#define COMMUX_HAS_ACTIVE_PROGRESS_DEFAULT 1
 
 namespace commux {
 
@@ -48,6 +51,13 @@ class ProcessGroupUCX : public c10d::Backend {
   ~ProcessGroupUCX() override;
 
   const std::string getBackendName() const override { return "ucx"; }
+
+  // Choose the wait policy for this worker. COMMUX_ACTIVE_PROGRESS takes
+  // precedence. Outstanding point-to-point operations keep their posting mode.
+  void set_active_progress_default(bool active);
+  bool active_progress() const {
+    return active_progress_.load(std::memory_order_relaxed);
+  }
 
   // --- point-to-point (tagged) -------------------------------------------
   c10::intrusive_ptr<c10d::Work> send(std::vector<at::Tensor>& tensors,
@@ -133,6 +143,7 @@ class ProcessGroupUCX : public c10d::Backend {
     uint32_t tag;
   };
   bool coalescing_ = false;
+  std::atomic<bool> active_progress_{false};
   std::vector<DeferredOp> deferred_;
   c10::intrusive_ptr<c10d::Work> pending_;
 };
