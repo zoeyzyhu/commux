@@ -65,6 +65,17 @@ int main(int argc, char** argv) {
 
   auto pg = c10::make_intrusive<commux::ProcessGroupUCX>(store, rank, size);
 
+  const char* override_value = std::getenv("COMMUX_ACTIVE_PROGRESS");
+  const bool forced_active =
+      override_value && std::string(override_value) == "1";
+  check(pg->active_progress() == forced_active, "standalone wait policy");
+  pg->set_active_progress_default(true);
+  check(pg->active_progress() == (!override_value || forced_active),
+        "active default respects explicit override");
+  pg->set_active_progress_default(false);
+  check(pg->active_progress() == forced_active,
+        "timed default respects explicit override");
+
   const char* dev_env = std::getenv("UCXPG_DEVICE");
   bool want_cuda = dev_env != nullptr && std::string(dev_env) == "cuda";
   torch::Device device(torch::kCPU);

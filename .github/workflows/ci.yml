@@ -112,7 +112,14 @@ jobs:
           # COMMUX_DEADLOCK runs the lost-wakeup regression test (many threads
           # parked on the shared worker must all wake). Both are 2-rank.
           export COMMUX_MT=1 COMMUX_DEADLOCK=1
-          ./build/test_commux 1 2 127.0.0.1 29555 &
-          rank1=$!
-          ./build/test_commux 0 2 127.0.0.1 29555
-          wait "$rank1"  # a bare wait returns 0; this returns rank 1's status
+          for mode in auto 0 1; do
+            if [[ "$mode" == auto ]]; then
+              unset COMMUX_ACTIVE_PROGRESS
+            else
+              export COMMUX_ACTIVE_PROGRESS="$mode"
+            fi
+            timeout 120 ./build/test_commux 1 2 127.0.0.1 29555 &
+            rank1=$!
+            timeout 120 ./build/test_commux 0 2 127.0.0.1 29555
+            wait "$rank1"
+          done
